@@ -193,6 +193,14 @@ function App() {
   const [dragOverWindow, setDragOverWindow] = useState(false);
   const [activeDrag, setActiveDrag] = useState<string | null>(null);
 
+  // Guards for the background directory auto-refresh poll: `interactingRef`
+  // is true while the user is typing in an input/dialog (rename, file editor,
+  // new file, search, delete confirm) — the poll must not refresh then, or it
+  // would blow the open input away mid-edit. `pollBusyRef` prevents a slow
+  // refresh from stacking up and saturating the single SSH session.
+  const interactingRef = useRef(false);
+  const pollBusyRef = useRef(false);
+
   const isPermissionError = (err: unknown): boolean => {
     const msg = String(err).toLowerCase();
     return msg.includes("permission denied") || msg.includes("operation not permitted");
@@ -233,9 +241,27 @@ function App() {
     } catch (_) {}
   };
 
+  // Track whether the user is mid-interaction so the background poll below can
+  // skip refreshing. Updating a ref (not state) avoids re-creating the poll
+  // interval on every keystroke.
+  useEffect(() => {
+    interactingRef.current =
+      renamingFile !== null ||
+      editingFile !== null ||
+      showNewFileInput ||
+      showSearch ||
+      confirmDelete !== null;
+  }, [renamingFile, editingFile, showNewFileInput, showSearch, confirmDelete]);
+
   useEffect(() => {
     if (!connected) return;
     const interval = setInterval(async () => {
+      // Skip the refresh while the user is typing in an input/dialog: it would
+      // re-render the file list out from under the open input (what looked like
+      // a "freeze mid edit"). Also skip if a previous refresh is still running,
+      // so a slow server can't stack up calls and saturate the SSH session.
+      if (interactingRef.current || pollBusyRef.current) return;
+      pollBusyRef.current = true;
       try {
         let entries: FileEntry[];
         try {
@@ -252,7 +278,9 @@ function App() {
           return a.name.localeCompare(b.name);
         });
         setFiles(entries);
-      } catch {}
+      } catch {} finally {
+        pollBusyRef.current = false;
+      }
     }, 20000);
     return () => clearInterval(interval);
   }, [connected, currentPath, sudoPassword]);
