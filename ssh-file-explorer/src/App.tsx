@@ -164,9 +164,15 @@ function RenameInput({ initial, onCommit, onCancel }: {
       onBlur={() => finish(() => onCommit(value))}
       className="bg-zinc-800 text-zinc-200 text-sm px-2 py-0.5 rounded border border-zinc-600 focus:border-emerald-500 outline-none flex-1 min-w-0"
       onClick={(e) => e.stopPropagation()}
+      // Double-clicking a row opens the file; in here it only selects a word.
+      onDoubleClick={(e) => e.stopPropagation()}
     />
   );
 }
+
+// Loading a very large file into the editor locks up the whole window. The
+// backend enforces the same limit (MAX_EDITOR_BYTES) for sizes unknown here.
+const MAX_EDITOR_BYTES = 10 * 1024 * 1024;
 
 function App() {
   const [connected, setConnected] = useState(false);
@@ -1155,6 +1161,10 @@ function App() {
     const filePath = dir === "/" ? `/${file.name}` : `${dir}/${file.name}`;
     if (file.is_dir) {
       listFiles(filePath);
+      return;
+    }
+    if (file.size > MAX_EDITOR_BYTES) {
+      setError(`"${file.name}" is too large to open in the editor (${formatSize(file.size)}, limit 10 MB). Download it instead.`);
       return;
     }
     setError("");

@@ -716,16 +716,34 @@ async fn sudo_list_directory(path: String, sudo_password: String, state: State<'
     Ok(entries)
 }
 
+// Largest file the editor will load. Passing hundreds of megabytes to the web
+// view makes WebKit spin at 100% CPU and freezes the window for good.
+const MAX_EDITOR_BYTES: usize = 10 * 1024 * 1024;
+
+// Refuse content the editor can't handle: binary data (which would also be
+// corrupted by saving it back as text) and files over the size limit.
+fn check_editable(path: &str, content: String) -> Result<String, String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if content.contains('\0') {
+        return Err(format!("\"{}\" is not a text file, so it can't be opened in the editor. Download it instead.", name));
+    }
+    if content.len() > MAX_EDITOR_BYTES {
+        return Err(format!("\"{}\" is too large to open in the editor (limit 10 MB). Download it instead.", name));
+    }
+    Ok(content)
+}
+
 #[tauri::command]
 async fn read_file(path: String, state: State<'_, SshSession>) -> Result<String, String> {
     let session = current_session(&state).await?;
     let session = session.as_ref();
-    let cmd = format!("cat {} 2>&1", shell_escape(&path));
+    // One byte over the limit is enough to know the file is too large.
+    let cmd = format!("cat {} 2>&1 | head -c {}", shell_escape(&path), MAX_EDITOR_BYTES + 1);
     let output = exec_ssh(session, &cmd).await?;
     if output.starts_with("cat:") && (output.contains("Permission denied") || output.contains("No such file")) {
         return Err(output.trim().to_string());
     }
-    Ok(output)
+    check_editable(&path, output)
 }
 
 #[tauri::command]
@@ -842,8 +860,10 @@ async fn sudo_rename_file(old_path: String, new_path: String, sudo_password: Str
 async fn sudo_read_file(path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<String, String> {
     let session = current_session(&state).await?;
     let session = session.as_ref();
-    let cmd = format!("cat {}", shell_escape(&path));
-    sudo_exec_ssh(session, &sudo_password, &cmd).await
+    // A single command, not a pipe, so a failed read keeps its exit code.
+    let cmd = format!("head -c {} {}", MAX_EDITOR_BYTES + 1, shell_escape(&path));
+    let output = sudo_exec_ssh(session, &sudo_password, &cmd).await?;
+    check_editable(&path, output)
 }
 
 #[tauri::command]
