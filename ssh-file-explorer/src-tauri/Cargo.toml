@@ -1,6 +1,6 @@
 [package]
 name = "ssh-file-explorer"
-version = "1.2.10"
+version = "1.2.11"
 description = "Browse and manage remote Linux files over SSH"
 authors = ["JPOgnibene"]
 license = "MIT"
