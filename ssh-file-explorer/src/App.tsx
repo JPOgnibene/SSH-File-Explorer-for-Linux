@@ -15,6 +15,7 @@ import { save, open } from "@tauri-apps/plugin-dialog";
 import { downloadDir, homeDir } from "@tauri-apps/api/path";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getVersion } from "@tauri-apps/api/app";
 import "./App.css";
 
 // Windows uses a native OLE virtual-file drag source to drop remote files onto
@@ -164,6 +165,7 @@ function App() {
   const [renamingFile, setRenamingFile] = useState<FileEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const renameSubmittingRef = useRef(false);
+  const [appVersion, setAppVersion] = useState("");
 
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: FileEntry | null } | null>(null);
   const [clipboard, setClipboard] = useState<{ path: string; name: string; is_dir: boolean }[] | null>(null);
@@ -200,6 +202,7 @@ function App() {
   useEffect(() => {
     loadSavedConnections();
     loadSshKeys();
+    getVersion().then(setAppVersion).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -1356,6 +1359,7 @@ function App() {
             <div className="text-center mb-8">
               <h1 className="text-2xl font-semibold text-white">SSH File Explorer</h1>
               <p className="text-zinc-500 mt-1">Connect to a remote Linux machine</p>
+              {appVersion && <p className="text-xs text-zinc-600 mt-1">v{appVersion}</p>}
             </div>
 
             <form onSubmit={handleConnect} className="space-y-4">
@@ -1533,8 +1537,9 @@ function App() {
             </svg>
           </button>
         )}
-        <div className="flex items-center text-sm text-zinc-400">
+        <div className="flex items-center gap-2 text-sm text-zinc-400">
           <span className="text-zinc-300 font-medium">{username}@{host}</span>
+          {appVersion && <span className="text-xs text-zinc-600">v{appVersion}</span>}
         </div>
 
         <div className="flex-1" />
