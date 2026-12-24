@@ -163,6 +163,7 @@ function App() {
   const [confirmDelete, setConfirmDelete] = useState<FileEntry[] | null>(null);
   const [renamingFile, setRenamingFile] = useState<FileEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const renameSubmittingRef = useRef(false);
 
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: FileEntry | null } | null>(null);
   const [clipboard, setClipboard] = useState<{ path: string; name: string; is_dir: boolean }[] | null>(null);
@@ -871,14 +872,24 @@ function App() {
   };
 
   const handleRename = async () => {
-    if (!renamingFile || !renameValue.trim() || renameValue === renamingFile.name) {
+    // Enter (onKeyDown) and onBlur both call this; guard against a second,
+    // concurrent run operating on state the first has already acted on.
+    if (renameSubmittingRef.current) return;
+    const target = renamingFile;
+    const newName = renameValue.trim();
+    if (!target || !newName || newName === target.name) {
       setRenamingFile(null);
       setRenameValue("");
       return;
     }
+    renameSubmittingRef.current = true;
     setError("");
-    const oldPath = currentPath === "/" ? `/${renamingFile.name}` : `${currentPath}/${renamingFile.name}`;
-    const newPath = currentPath === "/" ? `/${renameValue.trim()}` : `${currentPath}/${renameValue.trim()}`;
+    const oldPath = currentPath === "/" ? `/${target.name}` : `${currentPath}/${target.name}`;
+    const newPath = currentPath === "/" ? `/${newName}` : `${currentPath}/${newName}`;
+    // Close the rename input immediately so the UI never looks frozen while
+    // the request is in flight; any failure is surfaced via setError below.
+    setRenamingFile(null);
+    setRenameValue("");
     try {
       try {
         await invoke("rename_file", { oldPath, newPath });
@@ -894,10 +905,10 @@ function App() {
       }
     } catch (e) {
       setError(String(e));
+    } finally {
+      renameSubmittingRef.current = false;
+      await listFiles(currentPath);
     }
-    setRenamingFile(null);
-    setRenameValue("");
-    await listFiles(currentPath);
   };
 
   const handlePaste = async () => {

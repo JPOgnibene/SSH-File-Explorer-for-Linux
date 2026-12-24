@@ -452,20 +452,31 @@ async fn ssh_disconnect(state: State<'_, SshSession>) -> Result<(), String> {
 }
 
 async fn exec_ssh(session: &russh::client::Handle<ClientHandler>, cmd: &str) -> Result<String, String> {
-    let channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
+    let mut channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
     channel.exec(true, cmd.as_bytes()).await.map_err(|e| format!("Exec error: {}", e))?;
 
+    // Drive the channel's own message loop until the server closes it
+    // (wait() returns None). Reading via into_stream() relied on the stream
+    // reporting EOF; if that close sequence is ever missed the read blocks
+    // forever. Callers hold the session lock across this call, so a single
+    // hang here deadlocks every other SSH operation (the whole app freezes).
+    // The wait() loop ends deterministically on channel close, and the
+    // timeout guarantees the session lock is always released.
     let mut output = Vec::new();
-    let mut stream = channel.into_stream();
-
-    use tokio::io::AsyncReadExt;
-    let mut buf = vec![0u8; 65536];
-    loop {
-        match stream.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => output.extend_from_slice(&buf[..n]),
-            Err(_) => break,
+    let collected = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let Some(msg) = channel.wait().await else { break };
+            match msg {
+                russh::ChannelMsg::Data { ref data } => output.extend_from_slice(data.as_ref()),
+                russh::ChannelMsg::ExtendedData { ref data, .. } => output.extend_from_slice(data.as_ref()),
+                _ => {}
+            }
         }
+    })
+    .await;
+
+    if collected.is_err() {
+        return Err(format!("Command timed out: {}", cmd));
     }
 
     Ok(String::from_utf8_lossy(&output).into_owned())
