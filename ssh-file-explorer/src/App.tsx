@@ -917,10 +917,28 @@ function App() {
     setError("");
     const oldPath = currentPath === "/" ? `/${target.name}` : `${currentPath}/${target.name}`;
     const newPath = currentPath === "/" ? `/${newName}` : `${currentPath}/${newName}`;
-    // Close the rename input immediately so the UI never looks frozen while
-    // the request is in flight; any failure is surfaced via setError below.
+    // Close the input AND optimistically rename the entry in place, so the new
+    // name shows immediately — no waiting on a server round-trip, no freeze.
+    // Snapshot the current list so we can roll back if the backend rejects it.
+    const prevFiles = files;
     setRenamingFile(null);
     setRenameValue("");
+    setFiles(prev => {
+      const updated = prev.map(f => (f.name === target.name ? { ...f, name: newName } : f));
+      updated.sort((a, b) => {
+        if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      return updated;
+    });
+    // Keep any selection in sync with the renamed entry (selection is keyed by name).
+    setSelectedFiles(prev => {
+      if (!prev.has(target.name)) return prev;
+      const next = new Set(prev);
+      next.delete(target.name);
+      next.add(newName);
+      return next;
+    });
     try {
       try {
         await invoke("rename_file", { oldPath, newPath });
@@ -935,10 +953,11 @@ function App() {
         closeEditor();
       }
     } catch (e) {
+      // Rename was rejected: roll back the optimistic change and show why.
       setError(String(e));
+      setFiles(prevFiles);
     } finally {
       renameSubmittingRef.current = false;
-      await listFiles(currentPath);
     }
   };
 
