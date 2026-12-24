@@ -306,6 +306,26 @@ function App() {
     return () => { window.removeEventListener("keydown", handleKeyDown); window.removeEventListener("click", dismissContextMenu); };
   }, [connected]);
 
+  // The context menu closes on the first click of a double-click, so the second
+  // one would land on whatever is underneath: closing a rename box that just
+  // opened, or opening another file. Ignore it.
+  useEffect(() => {
+    let startedInMenu = false;
+    const handleMouse = (e: MouseEvent) => {
+      if (e.detail >= 2) {
+        if (startedInMenu) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      } else if (e.type === "mousedown") {
+        startedInMenu = e.target instanceof Element && e.target.closest("[data-context-menu]") !== null;
+      }
+    };
+    const types = ["mousedown", "click", "dblclick"] as const;
+    types.forEach(t => window.addEventListener(t, handleMouse, true));
+    return () => types.forEach(t => window.removeEventListener(t, handleMouse, true));
+  }, []);
+
   const listFilesRef = useRef<(path: string) => Promise<void>>(null as unknown as (path: string) => Promise<void>);
 
   const loadSshKeys = async () => {
@@ -2297,6 +2317,7 @@ function App() {
               el.style.top = `${y}px`;
             }
           }}
+          data-context-menu=""
           className="fixed z-50 bg-zinc-800 border border-zinc-700 rounded-lg shadow-xl py-1 min-w-[160px]"
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={() => setContextMenu(null)}
