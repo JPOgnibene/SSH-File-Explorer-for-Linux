@@ -164,7 +164,10 @@ function App() {
   const [confirmDelete, setConfirmDelete] = useState<FileEntry[] | null>(null);
   const [renamingFile, setRenamingFile] = useState<FileEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const renameSubmittingRef = useRef(false);
+  // Paths with a rename request in flight. Keyed by path (not a single
+  // boolean) so the Enter+onBlur double-fire for ONE rename is de-duped while a
+  // slow in-flight rename never blocks starting a rename on a DIFFERENT file.
+  const renameSubmittingRef = useRef<Set<string>>(new Set());
   const [appVersion, setAppVersion] = useState("");
 
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: FileEntry | null } | null>(null);
@@ -273,6 +276,10 @@ function App() {
             return;
           }
         }
+        // The user may have started interacting (e.g. began a rename) while
+        // this refresh was in flight — don't overwrite the list / optimistic
+        // update out from under them.
+        if (interactingRef.current) return;
         entries.sort((a, b) => {
           if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
           return a.name.localeCompare(b.name);
@@ -903,9 +910,6 @@ function App() {
   };
 
   const handleRename = async () => {
-    // Enter (onKeyDown) and onBlur both call this; guard against a second,
-    // concurrent run operating on state the first has already acted on.
-    if (renameSubmittingRef.current) return;
     const target = renamingFile;
     const newName = renameValue.trim();
     if (!target || !newName || newName === target.name) {
@@ -913,10 +917,14 @@ function App() {
       setRenameValue("");
       return;
     }
-    renameSubmittingRef.current = true;
-    setError("");
     const oldPath = currentPath === "/" ? `/${target.name}` : `${currentPath}/${target.name}`;
     const newPath = currentPath === "/" ? `/${newName}` : `${currentPath}/${newName}`;
+    // Enter (onKeyDown) and onBlur both fire this for the SAME rename; de-dupe
+    // by path. A different file's rename has a different path, so it is never
+    // blocked by a slow in-flight one.
+    if (renameSubmittingRef.current.has(oldPath)) return;
+    renameSubmittingRef.current.add(oldPath);
+    setError("");
     // Close the input AND optimistically rename the entry in place, so the new
     // name shows immediately — no waiting on a server round-trip, no freeze.
     // Snapshot the current list so we can roll back if the backend rejects it.
@@ -957,7 +965,7 @@ function App() {
       setError(String(e));
       setFiles(prevFiles);
     } finally {
-      renameSubmittingRef.current = false;
+      renameSubmittingRef.current.delete(oldPath);
     }
   };
 
