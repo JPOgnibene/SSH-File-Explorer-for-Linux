@@ -453,12 +453,24 @@ async fn ssh_disconnect(state: State<'_, SshSession>) -> Result<(), String> {
     Ok(())
 }
 
+// Take a handle to the live connection. The session lock is held only for this
+// clone, never across network I/O: russh multiplexes channels, so one slow
+// command (a copy, a big delete) must not make every other command wait.
+async fn current_session(state: &SshSession) -> Result<Arc<russh::client::Handle<ClientHandler>>, String> {
+    state.lock().await.session.clone().ok_or_else(|| "Not connected".to_string())
+}
+
 async fn exec_ssh(session: &russh::client::Handle<ClientHandler>, cmd: &str) -> Result<String, String> {
+    exec_ssh_timeout(session, cmd, std::time::Duration::from_secs(30)).await
+}
+
+async fn exec_ssh_timeout(
+    session: &russh::client::Handle<ClientHandler>,
+    cmd: &str,
+    limit: std::time::Duration,
+) -> Result<String, String> {
     // The ENTIRE operation — opening the channel, sending exec, and reading
-    // output — is wrapped in one timeout. Callers hold the session lock across
-    // this call, so a hang in ANY step (not just the read) would deadlock every
-    // other SSH operation and freeze the whole app. The timeout guarantees the
-    // session lock is always released.
+    // output — is wrapped in one timeout, so no step can hang forever.
     let fut = async {
         let mut channel = session
             .channel_open_session()
@@ -486,7 +498,7 @@ async fn exec_ssh(session: &russh::client::Handle<ClientHandler>, cmd: &str) -> 
         Ok::<String, String>(String::from_utf8_lossy(&output).into_owned())
     };
 
-    match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
+    match tokio::time::timeout(limit, fut).await {
         Ok(result) => result,
         Err(_) => Err(format!("Command timed out: {}", cmd)),
     }
@@ -566,8 +578,8 @@ async fn sudo_exec_ssh(session: &russh::client::Handle<ClientHandler>, password:
 
 #[tauri::command]
 async fn check_writable(path: String, state: State<'_, SshSession>) -> Result<bool, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let probe = format!("{}/.sftp_write_probe", path.trim_end_matches('/'));
     let cmd = format!(
         "touch {} 2>/dev/null && rm -f {} && echo 'y' || echo 'n'",
@@ -580,8 +592,8 @@ async fn check_writable(path: String, state: State<'_, SshSession>) -> Result<bo
 
 #[tauri::command]
 async fn check_sudo_writable(path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<bool, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let probe = format!("{}/.sftp_sudo_probe", path.trim_end_matches('/'));
     let escaped_pw = sudo_password.replace("'", "'\\''");
     let cmd = format!(
@@ -596,23 +608,15 @@ async fn check_sudo_writable(path: String, sudo_password: String, state: State<'
 
 #[tauri::command]
 async fn list_directory(path: String, state: State<'_, SshSession>) -> Result<Vec<FileEntry>, String> {
-    // Clone the connection handle and release the session lock BEFORE any
-    // network I/O. list_directory is driven by a background auto-refresh poll;
-    // holding the lock across the (possibly slow) `find` would serialize every
-    // other SSH operation behind the poll, so a rename or a click would appear
-    // frozen while it waited for the lock. russh multiplexes channels, so
-    // running exec on a cloned handle without holding the lock is safe.
-    let session = {
-        let s = state.lock().await;
-        s.session.as_ref().ok_or("Not connected")?.clone()
-    };
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
 
     let cmd = format!(
         "LC_ALL=C find {} -maxdepth 1 -mindepth 1 -exec stat -c '%n|%F|%s|%Y|%a' {{}} + 2>/dev/null; true",
         shell_escape(&path)
     );
 
-    let text = exec_ssh(&session, &cmd).await?;
+    let text = exec_ssh(session, &cmd).await?;
     let mut entries = Vec::new();
 
     for line in text.lines() {
@@ -652,7 +656,7 @@ async fn list_directory(path: String, state: State<'_, SshSession>) -> Result<Ve
 
     if entries.is_empty() {
         let check = format!("ls {} 2>&1", shell_escape(&path));
-        let check_output = exec_ssh(&session, &check).await.unwrap_or_default();
+        let check_output = exec_ssh(session, &check).await.unwrap_or_default();
         if check_output.contains("Permission denied") {
             return Err("Permission Denied: Sudo Required".to_string());
         }
@@ -663,8 +667,8 @@ async fn list_directory(path: String, state: State<'_, SshSession>) -> Result<Ve
 
 #[tauri::command]
 async fn sudo_list_directory(path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<Vec<FileEntry>, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
 
     let cmd = format!(
         "LC_ALL=C find {} -maxdepth 1 -mindepth 1 -exec stat -c '%n|%F|%s|%Y|%a' {{}} + 2>/dev/null; true",
@@ -714,8 +718,8 @@ async fn sudo_list_directory(path: String, sudo_password: String, state: State<'
 
 #[tauri::command]
 async fn read_file(path: String, state: State<'_, SshSession>) -> Result<String, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let cmd = format!("cat {} 2>&1", shell_escape(&path));
     let output = exec_ssh(session, &cmd).await?;
     if output.starts_with("cat:") && (output.contains("Permission denied") || output.contains("No such file")) {
@@ -726,8 +730,8 @@ async fn read_file(path: String, state: State<'_, SshSession>) -> Result<String,
 
 #[tauri::command]
 async fn write_file(path: String, content: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
 
     let channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
     let cmd = format!("sh -c 'cat > {}' 2>&1", shell_escape(&path));
@@ -757,8 +761,8 @@ async fn write_file(path: String, content: String, state: State<'_, SshSession>)
 
 #[tauri::command]
 async fn create_file(path: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let parent = match path.rfind('/') {
         Some(pos) if pos > 0 => &path[..pos],
         _ => "/",
@@ -773,8 +777,8 @@ async fn create_file(path: String, state: State<'_, SshSession>) -> Result<(), S
 
 #[tauri::command]
 async fn create_directory(path: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let cmd = format!("mkdir -p {} 2>&1", shell_escape(&path));
     let output = exec_ssh(session, &cmd).await?;
     if !output.trim().is_empty() {
@@ -785,14 +789,15 @@ async fn create_directory(path: String, state: State<'_, SshSession>) -> Result<
 
 #[tauri::command]
 async fn delete_file(path: String, is_dir: bool, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let cmd = if is_dir {
         format!("rm -rf {} 2>&1", shell_escape(&path))
     } else {
         format!("rm -f {} 2>&1", shell_escape(&path))
     };
-    let output = exec_ssh(session, &cmd).await?;
+    // Deleting a large folder can legitimately take minutes.
+    let output = exec_ssh_timeout(session, &cmd, std::time::Duration::from_secs(600)).await?;
     if !output.trim().is_empty() {
         return Err(output.trim().to_string());
     }
@@ -826,8 +831,8 @@ async fn rename_file(old_path: String, new_path: String, state: State<'_, SshSes
 
 #[tauri::command]
 async fn sudo_rename_file(old_path: String, new_path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let cmd = format!("mv {} {}", shell_escape(&old_path), shell_escape(&new_path));
     sudo_exec_ssh(session, &sudo_password, &cmd).await?;
     Ok(())
@@ -835,16 +840,16 @@ async fn sudo_rename_file(old_path: String, new_path: String, sudo_password: Str
 
 #[tauri::command]
 async fn sudo_read_file(path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<String, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let cmd = format!("cat {}", shell_escape(&path));
     sudo_exec_ssh(session, &sudo_password, &cmd).await
 }
 
 #[tauri::command]
 async fn sudo_write_file(path: String, content: String, sudo_password: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let escaped_content = content.replace("'", "'\\''");
     let cmd = format!("printf '%s' '{}' > {}", escaped_content, shell_escape(&path));
     sudo_exec_ssh(session, &sudo_password, &cmd).await?;
@@ -853,8 +858,8 @@ async fn sudo_write_file(path: String, content: String, sudo_password: String, s
 
 #[tauri::command]
 async fn sudo_create_file(path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let parent = match path.rfind('/') {
         Some(pos) if pos > 0 => &path[..pos],
         _ => "/",
@@ -866,8 +871,8 @@ async fn sudo_create_file(path: String, sudo_password: String, state: State<'_, 
 
 #[tauri::command]
 async fn sudo_create_directory(path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let cmd = format!("mkdir -p {}", shell_escape(&path));
     sudo_exec_ssh(session, &sudo_password, &cmd).await?;
     Ok(())
@@ -875,8 +880,8 @@ async fn sudo_create_directory(path: String, sudo_password: String, state: State
 
 #[tauri::command]
 async fn sudo_delete_file(path: String, is_dir: bool, sudo_password: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let cmd = if is_dir {
         format!("rm -rf {}", shell_escape(&path))
     } else {
@@ -895,8 +900,8 @@ async fn copy_path(
     is_dir: bool,
     state: State<'_, SshSession>,
 ) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let file_name = src.rsplit('/').next().unwrap_or(&src).to_string();
 
     let size_cmd = if is_dir {
@@ -962,8 +967,8 @@ async fn sudo_copy_path(
     sudo_password: String,
     state: State<'_, SshSession>,
 ) -> Result<(), String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let file_name = src.rsplit('/').next().unwrap_or(&src).to_string();
 
     let size_cmd = if is_dir {
@@ -1031,8 +1036,8 @@ struct SearchResult {
 
 #[tauri::command]
 async fn search_files(query: String, search_path: String, state: State<'_, SshSession>) -> Result<Vec<SearchResult>, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let escaped_query = query.replace("'", "'\\''");
     let cmd = format!(
         "find {} -maxdepth 1 -iname '*{}*' -not -name '.*' -printf '%y|%p\\n' 2>/dev/null | head -50",
@@ -1062,8 +1067,8 @@ async fn search_files(query: String, search_path: String, state: State<'_, SshSe
 
 #[tauri::command]
 async fn sudo_search_files(query: String, search_path: String, sudo_password: String, state: State<'_, SshSession>) -> Result<Vec<SearchResult>, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    let session = current_session(&state).await?;
+    let session = session.as_ref();
     let escaped_query = query.replace("'", "'\\''");
     let cmd = format!(
         "find {} -maxdepth 1 -iname '*{}*' -not -name '.*' -printf '%y|%p\\n' 2>/dev/null | head -50; true",
@@ -1096,8 +1101,8 @@ async fn download_file(app: AppHandle, transfer_id: String, remote_path: String,
     let file_name = remote_path.rsplit('/').next().unwrap_or(&remote_path).to_string();
 
     let (total_bytes, sftp) = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
 
         let total_bytes: u64 = {
             let cmd = format!("stat -c '%s' {}", shell_escape(&remote_path));
@@ -1155,8 +1160,8 @@ async fn download_directory(
     let dir_name = remote_path.rsplit('/').next().unwrap_or(&remote_path).to_string();
 
     let (file_list, total_bytes) = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let cmd = format!(
             "find {} -type f -printf '%s|%P\\n' 2>/dev/null",
             shell_escape(&remote_path)
@@ -1191,8 +1196,8 @@ async fn download_directory(
         .map_err(|e| format!("Failed to create local directory: {}", e))?;
 
     let sftp = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
         channel.request_subsystem(true, "sftp").await.map_err(|e| format!("SFTP subsystem error: {}", e))?;
         russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP init error: {}", e))?
@@ -1257,8 +1262,8 @@ async fn upload_file(app: AppHandle, transfer_id: String, local_path: String, re
         .unwrap_or(0);
 
     let sftp = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
         channel.request_subsystem(true, "sftp").await.map_err(|e| format!("SFTP subsystem error: {}", e))?;
         russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP init error: {}", e))?
@@ -1295,8 +1300,8 @@ async fn upload_file(app: AppHandle, transfer_id: String, local_path: String, re
 
     if cancelled {
         CANCELLED_TRANSFERS.lock().unwrap().remove(&transfer_id);
-        let s = state.lock().await;
-        if let Some(session) = s.session.as_ref() {
+        if let Ok(session) = current_session(&state).await {
+            let session = session.as_ref();
             let _ = exec_ssh(session, &format!("rm -f {}", shell_escape(&remote_path))).await;
         }
         return Err("Transfer cancelled".to_string());
@@ -1321,8 +1326,8 @@ async fn start_virtual_drag(
 
     let (entries, total_size) = if is_dir {
         let output = {
-            let s = state.lock().await;
-            let session = s.session.as_ref().ok_or("Not connected")?;
+            let session = current_session(&state).await?;
+            let session = session.as_ref();
             let cmd = format!(
                 "find {} -printf '%y|%s|%P\\n' 2>/dev/null",
                 shell_escape(&remote_path)
@@ -1374,8 +1379,8 @@ async fn start_virtual_drag(
         let has_files = entries.iter().any(|e| !e.is_dir);
         let has_children = entries.len() > 1;
         if !has_files && !has_children {
-            let s = state.lock().await;
-            let session = s.session.as_ref().ok_or("Not connected")?;
+            let session = current_session(&state).await?;
+            let session = session.as_ref();
             let check = format!("ls {} 2>&1", shell_escape(&remote_path));
             let check_output = exec_ssh(session, &check).await.unwrap_or_default();
             if check_output.contains("Permission denied") {
@@ -1461,8 +1466,8 @@ async fn start_multi_drag(
     for file in &files {
         if file.is_dir {
             let output = {
-                let s = state.lock().await;
-                let session = s.session.as_ref().ok_or("Not connected")?;
+                let session = current_session(&state).await?;
+                let session = session.as_ref();
                 let cmd = format!(
                     "find {} -printf '%y|%s|%P\\n' 2>/dev/null",
                     shell_escape(&file.remote_path)
@@ -1616,8 +1621,8 @@ async fn upload_directory(
     }
 
     {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let mkdir_args = dirs
             .iter()
             .map(|d| shell_escape(d))
@@ -1639,8 +1644,8 @@ async fn upload_directory(
     }
 
     let sftp = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let channel = session
             .channel_open_session()
             .await
@@ -1666,8 +1671,8 @@ async fn upload_directory(
     for (file_path, remote_file_path) in &files {
         if is_transfer_cancelled(&transfer_id) {
             CANCELLED_TRANSFERS.lock().unwrap().remove(&transfer_id);
-            let s = state.lock().await;
-            if let Some(session) = s.session.as_ref() {
+            if let Ok(session) = current_session(&state).await {
+                let session = session.as_ref();
                 let _ = exec_ssh(session, &format!("rm -rf {}", shell_escape(&remote_path))).await;
             }
             return Err("Transfer cancelled".to_string());
@@ -1686,8 +1691,8 @@ async fn upload_directory(
             if is_transfer_cancelled(&transfer_id) {
                 CANCELLED_TRANSFERS.lock().unwrap().remove(&transfer_id);
                 drop(remote_file);
-                let s = state.lock().await;
-                if let Some(session) = s.session.as_ref() {
+                if let Ok(session) = current_session(&state).await {
+                    let session = session.as_ref();
                     let _ = exec_ssh(session, &format!("rm -rf {}", shell_escape(&remote_path))).await;
                 }
                 return Err("Transfer cancelled".to_string());
@@ -1743,8 +1748,8 @@ async fn sudo_upload_file(
     let temp_path = format!("/tmp/.ssh-explorer-{}", transfer_id);
 
     let sftp = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
         channel.request_subsystem(true, "sftp").await.map_err(|e| format!("SFTP subsystem error: {}", e))?;
         russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP init error: {}", e))?
@@ -1781,16 +1786,16 @@ async fn sudo_upload_file(
 
     if cancelled {
         CANCELLED_TRANSFERS.lock().unwrap().remove(&transfer_id);
-        let s = state.lock().await;
-        if let Some(session) = s.session.as_ref() {
+        if let Ok(session) = current_session(&state).await {
+            let session = session.as_ref();
             let _ = exec_ssh(session, &format!("rm -f {}", shell_escape(&temp_path))).await;
         }
         return Err("Transfer cancelled".to_string());
     }
 
     let result = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let parent = match remote_path.rfind('/') {
             Some(pos) if pos > 0 => &remote_path[..pos],
             _ => "/",
@@ -1805,8 +1810,8 @@ async fn sudo_upload_file(
     };
 
     if result.is_err() {
-        let s = state.lock().await;
-        if let Some(session) = s.session.as_ref() {
+        if let Ok(session) = current_session(&state).await {
+            let session = session.as_ref();
             let _ = exec_ssh(session, &format!("rm -f {}", shell_escape(&temp_path))).await;
         }
     }
@@ -1857,8 +1862,8 @@ async fn sudo_upload_directory(
 
     // Create temp directory structure (no sudo needed — it's in /tmp)
     {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let mkdir_args = temp_dirs.iter().map(|d| shell_escape(d)).collect::<Vec<_>>().join(" ");
         let cmd = format!("mkdir -p {}", mkdir_args);
         exec_ssh(session, &cmd).await?;
@@ -1866,8 +1871,8 @@ async fn sudo_upload_directory(
 
     // Upload files to temp via SFTP
     let sftp = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
         channel.request_subsystem(true, "sftp").await.map_err(|e| format!("SFTP subsystem error: {}", e))?;
         russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP init error: {}", e))?
@@ -1914,8 +1919,8 @@ async fn sudo_upload_directory(
 
     if cancelled {
         CANCELLED_TRANSFERS.lock().unwrap().remove(&transfer_id);
-        let s = state.lock().await;
-        if let Some(session) = s.session.as_ref() {
+        if let Ok(session) = current_session(&state).await {
+            let session = session.as_ref();
             let _ = exec_ssh(session, &format!("rm -rf {}", shell_escape(&temp_base))).await;
         }
         return Err("Transfer cancelled".to_string());
@@ -1923,8 +1928,8 @@ async fn sudo_upload_directory(
 
     // Create target dirs and move files with sudo
     let result = {
-        let s = state.lock().await;
-        let session = s.session.as_ref().ok_or("Not connected")?;
+        let session = current_session(&state).await?;
+        let session = session.as_ref();
         let mkdir_args = target_dirs.iter().map(|d| shell_escape(d)).collect::<Vec<_>>().join(" ");
         let cmd = format!("mkdir -p {} && cp -rT {} {}", mkdir_args, shell_escape(&temp_base), shell_escape(&remote_path));
         sudo_exec_ssh(session, &sudo_password, &cmd).await
@@ -1932,8 +1937,8 @@ async fn sudo_upload_directory(
 
     // Clean up temp regardless of success/failure
     {
-        let s = state.lock().await;
-        if let Some(session) = s.session.as_ref() {
+        if let Ok(session) = current_session(&state).await {
+            let session = session.as_ref();
             let _ = exec_ssh(session, &format!("rm -rf {}", shell_escape(&temp_base))).await;
         }
     }

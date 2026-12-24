@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
 import { EditorState } from "@codemirror/state";
@@ -121,6 +121,53 @@ function FileIcon({ isDir }: { isDir: boolean }) {
   );
 }
 
+// Folders first, then by name. A shared collator is far faster than
+// localeCompare when a folder holds thousands of entries.
+const nameCollator = new Intl.Collator();
+const sortEntries = (entries: FileEntry[]): FileEntry[] =>
+  [...entries].sort((a, b) =>
+    a.is_dir !== b.is_dir ? (a.is_dir ? -1 : 1) : nameCollator.compare(a.name, b.name));
+
+const joinPath = (dir: string, name: string) => (dir === "/" ? `/${name}` : `${dir}/${name}`);
+
+// True if one path is the other, or contains it.
+const pathsOverlap = (a: string, b: string) =>
+  a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+
+// Above this many entries only the rows near the viewport are rendered.
+const WINDOWING_THRESHOLD = 200;
+const WINDOWING_OVERSCAN = 15;
+
+// Owns its text, so typing re-renders this input and not the whole file list.
+function RenameInput({ initial, onCommit, onCancel }: {
+  initial: string;
+  onCommit: (name: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  // Closing the input also blurs it; only the first of Enter/Escape/blur counts.
+  const doneRef = useRef(false);
+  const finish = (action: () => void) => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    action();
+  };
+  return (
+    <input
+      autoFocus
+      value={value}
+      onChange={(e) => setValue(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") finish(() => onCommit(value));
+        if (e.key === "Escape") finish(onCancel);
+      }}
+      onBlur={() => finish(() => onCommit(value))}
+      className="bg-zinc-800 text-zinc-200 text-sm px-2 py-0.5 rounded border border-zinc-600 focus:border-emerald-500 outline-none flex-1 min-w-0"
+      onClick={(e) => e.stopPropagation()}
+    />
+  );
+}
+
 function App() {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -163,11 +210,6 @@ function App() {
 
   const [confirmDelete, setConfirmDelete] = useState<FileEntry[] | null>(null);
   const [renamingFile, setRenamingFile] = useState<FileEntry | null>(null);
-  const [renameValue, setRenameValue] = useState("");
-  // Paths with a rename request in flight. Keyed by path (not a single
-  // boolean) so the Enter+onBlur double-fire for ONE rename is de-duped while a
-  // slow in-flight rename never blocks starting a rename on a DIFFERENT file.
-  const renameSubmittingRef = useRef<Set<string>>(new Set());
   const [appVersion, setAppVersion] = useState("");
 
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: FileEntry | null } | null>(null);
@@ -196,17 +238,43 @@ function App() {
   const [dragOverWindow, setDragOverWindow] = useState(false);
   const [activeDrag, setActiveDrag] = useState<string | null>(null);
 
-  // Guards for the background directory auto-refresh poll: `interactingRef`
-  // is true while the user is typing in an input/dialog (rename, file editor,
-  // new file, search, delete confirm) — the poll must not refresh then, or it
-  // would blow the open input away mid-edit. `pollBusyRef` prevents a slow
-  // refresh from stacking up and saturating the single SSH session.
-  const interactingRef = useRef(false);
-  const pollBusyRef = useRef(false);
+  // Current values for async code that outlives the render that started it.
+  const currentPathRef = useRef(currentPath);
+  currentPathRef.current = currentPath;
+  const editingFileRef = useRef(editingFile);
+  editingFileRef.current = editingFile;
+  // Bumped on disconnect, so leftover work never touches the next connection.
+  const connectionRef = useRef(0);
+  // File operations already shown in the list but not yet confirmed.
+  const pendingOpsRef = useRef<{ paths: string[]; done: Promise<void> }[]>([]);
+  // Bumped whenever an operation starts or ends; a listing fetched across a
+  // bump may be out of date and is discarded.
+  const opSeqRef = useRef(0);
+  const refreshBusyRef = useRef(false);
+  const refreshAgainRef = useRef(false);
+  // A background refresh must not reorder the list under an open rename box or
+  // delete prompt.
+  const holdRefreshRef = useRef(false);
+  holdRefreshRef.current = renamingFile !== null || confirmDelete !== null;
+
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const [rowHeight, setRowHeight] = useState(57);
 
   const isPermissionError = (err: unknown): boolean => {
     const msg = String(err).toLowerCase();
     return msg.includes("permission denied") || msg.includes("operation not permitted");
+  };
+
+  // Run a command, retrying it with sudo if it was refused for permissions.
+  const invokeWithSudo = async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
+    try {
+      return await invoke<T>(command, args);
+    } catch (e) {
+      if (!isPermissionError(e) || !sudoPassword) throw e;
+      return await invoke<T>(`sudo_${command}`, { ...args, sudoPassword });
+    }
   };
 
 
@@ -244,53 +312,86 @@ function App() {
     } catch (_) {}
   };
 
-  // Track whether the user is mid-interaction so the background poll below can
-  // skip refreshing. Updating a ref (not state) avoids re-creating the poll
-  // interval on every keystroke.
-  useEffect(() => {
-    interactingRef.current =
-      renamingFile !== null ||
-      editingFile !== null ||
-      showNewFileInput ||
-      showSearch ||
-      confirmDelete !== null;
-  }, [renamingFile, editingFile, showNewFileInput, showSearch, confirmDelete]);
+  // Re-read the current folder without a loading state or touching selection.
+  const refreshInBackground = async () => {
+    if (refreshBusyRef.current) {
+      refreshAgainRef.current = true;
+      return;
+    }
+    refreshBusyRef.current = true;
+    try {
+      do {
+        refreshAgainRef.current = false;
+        const path = currentPathRef.current;
+        const seq = opSeqRef.current;
+        const connection = connectionRef.current;
+        const entries = await invokeWithSudo<FileEntry[]>("list_directory", { path }).catch(() => null);
+        if (
+          entries &&
+          path === currentPathRef.current &&
+          seq === opSeqRef.current &&
+          connection === connectionRef.current &&
+          pendingOpsRef.current.length === 0 &&
+          !holdRefreshRef.current
+        ) {
+          setFiles(sortEntries(entries));
+        }
+      } while (refreshAgainRef.current);
+    } finally {
+      refreshBusyRef.current = false;
+    }
+  };
+  const refreshRef = useRef(refreshInBackground);
+  refreshRef.current = refreshInBackground;
 
   useEffect(() => {
     if (!connected) return;
-    const interval = setInterval(async () => {
-      // Skip the refresh while the user is typing in an input/dialog: it would
-      // re-render the file list out from under the open input (what looked like
-      // a "freeze mid edit"). Also skip if a previous refresh is still running,
-      // so a slow server can't stack up calls and saturate the SSH session.
-      if (interactingRef.current || pollBusyRef.current) return;
-      pollBusyRef.current = true;
-      try {
-        let entries: FileEntry[];
-        try {
-          entries = await invoke("list_directory", { path: currentPath });
-        } catch (e) {
-          if (isPermissionError(e) && sudoPassword) {
-            entries = await invoke("sudo_list_directory", { path: currentPath, sudoPassword });
-          } else {
-            return;
-          }
-        }
-        // The user may have started interacting (e.g. began a rename) while
-        // this refresh was in flight — don't overwrite the list / optimistic
-        // update out from under them.
-        if (interactingRef.current) return;
-        entries.sort((a, b) => {
-          if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-          return a.name.localeCompare(b.name);
-        });
-        setFiles(entries);
-      } catch {} finally {
-        pollBusyRef.current = false;
-      }
+    const interval = setInterval(() => {
+      if (!holdRefreshRef.current) refreshRef.current();
     }, 20000);
     return () => clearInterval(interval);
-  }, [connected, currentPath, sudoPassword]);
+  }, [connected]);
+
+  // Show a file operation in the list immediately, run it on the server in the
+  // background, and undo just that change if the server refuses it.
+  const runFileOp = async (op: {
+    paths: string[];
+    apply: (files: FileEntry[]) => FileEntry[];
+    undo: (files: FileEntry[]) => FileEntry[];
+    run: () => Promise<void>;
+  }): Promise<boolean> => {
+    const dir = currentPathRef.current;
+    const connection = connectionRef.current;
+    // Operations on the same path keep their order; unrelated ones overlap.
+    const earlier = pendingOpsRef.current
+      .filter(p => p.paths.some(a => op.paths.some(b => pathsOverlap(a, b))))
+      .map(p => p.done);
+    let markDone = () => {};
+    const pending = { paths: op.paths, done: new Promise<void>(resolve => { markDone = resolve; }) };
+    pendingOpsRef.current.push(pending);
+    opSeqRef.current++;
+    setError("");
+    setFiles(op.apply);
+    let ok = false;
+    try {
+      await Promise.all(earlier);
+      if (connection === connectionRef.current) {
+        await op.run();
+        ok = true;
+      }
+    } catch (e) {
+      if (connection === connectionRef.current) {
+        if (currentPathRef.current === dir) setFiles(op.undo);
+        setError(String(e));
+      }
+    }
+    pendingOpsRef.current = pendingOpsRef.current.filter(p => p !== pending);
+    opSeqRef.current++;
+    markDone();
+    if (connection !== connectionRef.current) return false;
+    if (pendingOpsRef.current.length === 0) refreshRef.current();
+    return ok;
+  };
 
   useEffect(() => {
     if (!connected) return;
@@ -510,11 +611,7 @@ function App() {
           throw e;
         }
       }
-      entries.sort((a, b) => {
-        if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-      setFiles(entries);
+      setFiles(sortEntries(entries));
       setSelectedFiles(new Set());
       setCurrentPath(path);
       if (navSkipPushRef.current) {
@@ -794,6 +891,8 @@ function App() {
   };
 
   const handleDisconnect = async () => {
+    connectionRef.current++;
+    pendingOpsRef.current = [];
     try {
       await invoke("ssh_disconnect");
     } catch (_) {}
@@ -841,132 +940,85 @@ function App() {
   };
 
   const handleCreateFile = async () => {
-    if (!newFileName.trim()) return;
-    const name = newFileName.trim();
-    const fullPath =
-      currentPath === "/" ? `/${name}` : `${currentPath}/${name}`;
-    setError("");
-    try {
-      const isDir = name.endsWith("/");
-      try {
-        if (isDir) {
-          await invoke("create_directory", { path: fullPath });
-        } else {
-          await invoke("create_file", { path: fullPath });
-        }
-      } catch (e) {
-        if (isPermissionError(e) && sudoPassword) {
-          if (isDir) {
-            await invoke("sudo_create_directory", { path: fullPath, sudoPassword });
-          } else {
-            await invoke("sudo_create_file", { path: fullPath, sudoPassword });
-          }
-        } else {
-          throw e;
-        }
-      }
-      setNewFileName("");
-      setShowNewFileInput(false);
-      // If a nested path like "dir/file.txt" was created, navigate to the parent dir
-      const slashIdx = name.indexOf("/");
-      if (!isDir && slashIdx !== -1) {
-        const targetDir = fullPath.substring(0, fullPath.lastIndexOf("/"));
-        await listFiles(targetDir);
-      } else {
-        await listFiles(currentPath);
-      }
-    } catch (e) {
-      setError(String(e));
+    const typed = newFileName.trim();
+    const parts = typed.split("/").filter(Boolean);
+    if (parts.length === 0) return;
+    const isDir = typed.endsWith("/");
+    const nested = parts.length > 1;
+    const dir = currentPath;
+    const path = joinPath(dir, parts.join("/"));
+    // For "dir/file.txt" the entry that shows up here is "dir".
+    const existed = files.some(f => f.name === parts[0]);
+    const entry: FileEntry = {
+      name: parts[0], is_dir: isDir || nested, size: 0, modified: "", permissions: "",
+    };
+    setNewFileName("");
+    setShowNewFileInput(false);
+    const ok = await runFileOp({
+      paths: [path],
+      apply: prev => (existed ? prev : sortEntries([...prev, entry])),
+      undo: prev => (existed ? prev : prev.filter(f => f.name !== entry.name)),
+      run: () => invokeWithSudo<void>(isDir ? "create_directory" : "create_file", { path }),
+    });
+    // If a nested path like "dir/file.txt" was created, navigate to the parent dir
+    if (ok && nested && !isDir && currentPathRef.current === dir) {
+      await listFiles(path.substring(0, path.lastIndexOf("/")));
     }
   };
 
   const handleDeleteFile = async (targets: FileEntry[]) => {
-    setError("");
+    const dir = currentPath;
+    const names = new Set(targets.map(f => f.name));
+    const failed: FileEntry[] = [];
     setConfirmDelete(null);
-    for (const file of targets) {
-      const filePath =
-        currentPath === "/"
-          ? `/${file.name}`
-          : `${currentPath}/${file.name}`;
-      try {
-        try {
-          await invoke("delete_file", { path: filePath, isDir: file.is_dir });
-        } catch (e) {
-          if (isPermissionError(e) && sudoPassword) {
-            await invoke("sudo_delete_file", { path: filePath, isDir: file.is_dir, sudoPassword });
-          } else {
-            throw e;
+    setSelectedFiles(new Set());
+    await runFileOp({
+      paths: targets.map(f => joinPath(dir, f.name)),
+      apply: prev => prev.filter(f => !names.has(f.name)),
+      undo: prev => sortEntries([...prev.filter(f => !failed.some(x => x.name === f.name)), ...failed]),
+      run: async () => {
+        let firstError: unknown;
+        for (const file of targets) {
+          const path = joinPath(dir, file.name);
+          try {
+            await invokeWithSudo<void>("delete_file", { path, isDir: file.is_dir });
+            if (editingFileRef.current === path) closeEditor();
+          } catch (e) {
+            if (failed.length === 0) firstError = e;
+            failed.push(file);
           }
         }
-        if (editingFile === filePath) {
-          closeEditor();
-        }
-      } catch (e) {
-        setError(String(e));
-      }
-    }
-    setSelectedFiles(new Set());
-    await listFiles(currentPath);
+        if (failed.length > 0) throw firstError;
+      },
+    });
   };
 
-  const handleRename = async () => {
-    const target = renamingFile;
-    const newName = renameValue.trim();
-    if (!target || !newName || newName === target.name) {
-      setRenamingFile(null);
-      setRenameValue("");
+  const handleRename = async (target: FileEntry, typed: string) => {
+    setRenamingFile(null);
+    const newName = typed.trim();
+    if (!newName || newName === target.name) return;
+    if (files.some(f => f.name === newName)) {
+      setError(`"${newName}" already exists in this folder`);
       return;
     }
-    const oldPath = currentPath === "/" ? `/${target.name}` : `${currentPath}/${target.name}`;
-    const newPath = currentPath === "/" ? `/${newName}` : `${currentPath}/${newName}`;
-    // Enter (onKeyDown) and onBlur both fire this for the SAME rename; de-dupe
-    // by path. A different file's rename has a different path, so it is never
-    // blocked by a slow in-flight one.
-    if (renameSubmittingRef.current.has(oldPath)) return;
-    renameSubmittingRef.current.add(oldPath);
-    setError("");
-    // Close the input AND optimistically rename the entry in place, so the new
-    // name shows immediately — no waiting on a server round-trip, no freeze.
-    // Snapshot the current list so we can roll back if the backend rejects it.
-    const prevFiles = files;
-    setRenamingFile(null);
-    setRenameValue("");
-    setFiles(prev => {
-      const updated = prev.map(f => (f.name === target.name ? { ...f, name: newName } : f));
-      updated.sort((a, b) => {
-        if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-      return updated;
-    });
-    // Keep any selection in sync with the renamed entry (selection is keyed by name).
-    setSelectedFiles(prev => {
-      if (!prev.has(target.name)) return prev;
+    const oldPath = joinPath(currentPath, target.name);
+    const newPath = joinPath(currentPath, newName);
+    const swapSelection = (from: string, to: string) => setSelectedFiles(prev => {
+      if (!prev.has(from)) return prev;
       const next = new Set(prev);
-      next.delete(target.name);
-      next.add(newName);
+      next.delete(from);
+      next.add(to);
       return next;
     });
-    try {
-      try {
-        await invoke("rename_file", { oldPath, newPath });
-      } catch (e) {
-        if (isPermissionError(e) && sudoPassword) {
-          await invoke("sudo_rename_file", { oldPath, newPath, sudoPassword });
-        } else {
-          throw e;
-        }
-      }
-      if (editingFile === oldPath) {
-        closeEditor();
-      }
-    } catch (e) {
-      // Rename was rejected: roll back the optimistic change and show why.
-      setError(String(e));
-      setFiles(prevFiles);
-    } finally {
-      renameSubmittingRef.current.delete(oldPath);
-    }
+    swapSelection(target.name, newName);
+    const ok = await runFileOp({
+      paths: [oldPath, newPath],
+      apply: prev => sortEntries(prev.map(f => (f.name === target.name ? { ...f, name: newName } : f))),
+      undo: prev => sortEntries(prev.map(f => (f.name === newName ? { ...f, name: target.name } : f))),
+      run: () => invokeWithSudo<void>("rename_file", { oldPath, newPath }),
+    });
+    if (!ok) swapSelection(newName, target.name);
+    else if (editingFileRef.current === oldPath) closeEditor();
   };
 
   const handlePaste = async () => {
@@ -1316,6 +1368,43 @@ function App() {
     }
   };
 
+  // Only render the rows near the viewport in large folders. Rendering all of
+  // them made every keystroke and click cost time proportional to folder size.
+  const windowed = files.length > WINDOWING_THRESHOLD;
+  const firstRow = windowed
+    ? Math.min(files.length, Math.max(0, Math.floor(scrollTop / rowHeight) - WINDOWING_OVERSCAN))
+    : 0;
+  const lastRow = windowed
+    ? Math.min(files.length, Math.ceil((scrollTop + viewportHeight) / rowHeight) + WINDOWING_OVERSCAN)
+    : files.length;
+  const visibleFiles = windowed ? files.slice(firstRow, lastRow) : files;
+
+  // Scroll position in coarse steps (well inside the overscan), so scrolling
+  // doesn't re-render on every pixel.
+  const syncScroll = () => {
+    const el = listScrollRef.current;
+    if (el) setScrollTop(Math.floor(el.scrollTop / 200) * 200);
+  };
+
+  useEffect(() => {
+    const el = listScrollRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => setViewportHeight(el.clientHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [connected]);
+
+  // Row height depends on fonts and on whether dates wrap, so measure it.
+  useLayoutEffect(() => {
+    if (!windowed) return;
+    syncScroll();
+    const rows = listScrollRef.current?.querySelectorAll("tr[data-file-row]");
+    if (!rows || rows.length === 0) return;
+    const measured =
+      (rows[rows.length - 1].getBoundingClientRect().bottom - rows[0].getBoundingClientRect().top) / rows.length;
+    if (measured > 0 && Math.abs(measured - rowHeight) > 0.5) setRowHeight(measured);
+  });
+
   const pathSegments = currentPath.split("/").filter(Boolean);
 
   // Host-key trust dialog. Defined once here so it can be rendered in BOTH the
@@ -1575,7 +1664,7 @@ function App() {
   }
 
   return (
-    <div className="min-h-screen bg-zinc-950 flex flex-col">
+    <div className="h-screen overflow-hidden bg-zinc-950 flex flex-col">
       {/* Top bar */}
       <div className="flex items-center gap-3 px-4 py-3 bg-zinc-900/50 border-b border-zinc-800">
         {!showSaveForm && (
@@ -1896,10 +1985,12 @@ function App() {
       <div className="flex-1 flex min-h-0">
         {/* File list */}
         <div
+          ref={listScrollRef}
+          onScroll={syncScroll}
           className={`overflow-auto ${editingFile ? "w-80 shrink-0 border-r border-zinc-800" : "flex-1"}`}
           onContextMenu={(e) => { if ((e.target as HTMLElement).closest("tr")) return; e.preventDefault(); setContextMenu({ x: e.clientX, y: e.clientY, file: null }); }}
         >
-          <table className="w-full text-sm">
+          <table className={`w-full text-sm ${windowed ? "table-fixed" : ""}`}>
             <thead>
               <tr className="text-xs text-zinc-500 uppercase tracking-wider border-b border-zinc-800/50">
                 <th className="text-left py-2.5 px-4 font-medium">Name</th>
@@ -1910,7 +2001,7 @@ function App() {
                     <th className="text-left py-2.5 px-4 font-medium w-28">Permissions</th>
                   </>
                 )}
-                <th className="w-10" />
+                <th className={windowed ? "w-24" : "w-10"} />
               </tr>
             </thead>
             <tbody>
@@ -1920,11 +2011,13 @@ function App() {
                   onClick={navigateUp}
                   className={`cursor-pointer transition group ${dropTarget === ".." ? "bg-blue-500/30 ring-1 ring-blue-500/50" : "hover:bg-zinc-900/50"}`}
                 >
-                  <td className="py-2 px-4 flex items-center gap-2.5">
-                    <svg className="w-5 h-5 text-zinc-500" fill="currentColor" viewBox="0 0 20 20">
-                      <path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" />
-                    </svg>
-                    <span className="text-zinc-400 group-hover:text-white transition">..</span>
+                  <td className="py-2 px-4">
+                    <div className="flex items-center gap-2.5">
+                      <svg className="w-5 h-5 text-zinc-500" fill="currentColor" viewBox="0 0 20 20">
+                        <path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" />
+                      </svg>
+                      <span className="text-zinc-400 group-hover:text-white transition">..</span>
+                    </div>
                   </td>
                   {!editingFile && (<><td /><td /><td /></>)}
                   <td />
@@ -1937,9 +2030,14 @@ function App() {
                   </td>
                 </tr>
               ) : (
-                files.map((file) => (
+                <>
+                {firstRow > 0 && (
+                  <tr aria-hidden="true"><td colSpan={editingFile ? 2 : 5} style={{ height: firstRow * rowHeight, padding: 0 }} /></tr>
+                )}
+                {visibleFiles.map((file) => (
                   <tr
                     key={file.name}
+                    data-file-row=""
                     {...(file.is_dir ? { "data-folder": file.name } : {})}
                     onClick={(e) => {
                       if (e.ctrlKey || e.metaKey) {
@@ -1988,26 +2086,21 @@ function App() {
                         : ""
                     }`}
                   >
-                    <td className="py-2 px-4 flex items-center gap-2.5">
-                      <FileIcon isDir={file.is_dir} />
-                      {renamingFile?.name === file.name ? (
-                        <input
-                          autoFocus
-                          value={renameValue}
-                          onChange={(e) => setRenameValue(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") handleRename();
-                            if (e.key === "Escape") { setRenamingFile(null); setRenameValue(""); }
-                          }}
-                          onBlur={handleRename}
-                          className="bg-zinc-800 text-zinc-200 text-sm px-2 py-0.5 rounded border border-zinc-600 focus:border-emerald-500 outline-none flex-1 min-w-0"
-                          onClick={(e) => e.stopPropagation()}
-                        />
-                      ) : (
-                        <span className="text-zinc-300 group-hover:text-white transition truncate">
-                          {file.name}
-                        </span>
-                      )}
+                    <td className="py-2 px-4">
+                      <div className="flex items-center gap-2.5">
+                        <FileIcon isDir={file.is_dir} />
+                        {renamingFile?.name === file.name ? (
+                          <RenameInput
+                            initial={file.name}
+                            onCommit={(name) => handleRename(file, name)}
+                            onCancel={() => setRenamingFile(null)}
+                          />
+                        ) : (
+                          <span className="text-zinc-300 group-hover:text-white transition truncate">
+                            {file.name}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     {!editingFile && (
                       <>
@@ -2074,7 +2167,11 @@ function App() {
                       </div>
                     </td>
                   </tr>
-                ))
+                ))}
+                {lastRow < files.length && (
+                  <tr aria-hidden="true"><td colSpan={editingFile ? 2 : 5} style={{ height: (files.length - lastRow) * rowHeight, padding: 0 }} /></tr>
+                )}
+                </>
               )}
             </tbody>
           </table>
@@ -2261,7 +2358,6 @@ function App() {
                   onClick={() => {
                     if (contextMenu.file) {
                       setRenamingFile(contextMenu.file);
-                      setRenameValue(contextMenu.file.name);
                     }
                     setContextMenu(null);
                   }}
