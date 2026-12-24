@@ -24,7 +24,7 @@ pub(crate) struct SshState {
     // Wrapped in Arc so callers can clone a handle out of the session lock and
     // run network I/O without holding the lock (russh multiplexes channels).
     pub(crate) session: Option<Arc<russh::client::Handle<ClientHandler>>>,
-    pub(crate) sftp: Option<russh_sftp::client::SftpSession>,
+    pub(crate) sftp: Option<Arc<russh_sftp::client::SftpSession>>,
 }
 
 pub(crate) struct ClientHandler {
@@ -376,7 +376,7 @@ async fn ssh_connect(
 
     let mut s = state.lock().await;
     s.session = Some(Arc::new(session));
-    s.sftp = Some(sftp);
+    s.sftp = Some(Arc::new(sftp));
     Ok(())
 }
 
@@ -437,7 +437,7 @@ async fn ssh_connect_key(
 
     let mut s = state.lock().await;
     s.session = Some(Arc::new(session));
-    s.sftp = Some(sftp);
+    s.sftp = Some(Arc::new(sftp));
     Ok(())
 }
 
@@ -801,14 +801,19 @@ async fn delete_file(path: String, is_dir: bool, state: State<'_, SshSession>) -
 
 #[tauri::command]
 async fn rename_file(old_path: String, new_path: String, state: State<'_, SshSession>) -> Result<(), String> {
-    let s = state.lock().await;
-    let sftp = s.sftp.as_ref().ok_or("Not connected")?;
+    // Clone the SFTP handle and release the session lock BEFORE the network
+    // call, so a rename never blocks other SSH operations (clicks, the refresh
+    // poll) while it is in flight.
+    let sftp = {
+        let s = state.lock().await;
+        s.sftp.as_ref().ok_or("Not connected")?.clone()
+    };
     // Rename over the existing SFTP channel, which is already used for listing
     // and transfers and is known-good. This avoids opening a new exec channel
     // for `mv`, whose completion signalling hangs against some servers. On a
     // permission error the message contains "Permission denied", so the
     // frontend still falls back to sudo_rename_file. The timeout guarantees the
-    // session lock is released even if the request never completes.
+    // request cannot hang indefinitely.
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         sftp.rename(old_path, new_path),
