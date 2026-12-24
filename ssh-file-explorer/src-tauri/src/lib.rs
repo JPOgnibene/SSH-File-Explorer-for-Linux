@@ -21,7 +21,9 @@ fn is_transfer_cancelled(id: &str) -> bool {
 mod virtual_drag;
 
 pub(crate) struct SshState {
-    pub(crate) session: Option<russh::client::Handle<ClientHandler>>,
+    // Wrapped in Arc so callers can clone a handle out of the session lock and
+    // run network I/O without holding the lock (russh multiplexes channels).
+    pub(crate) session: Option<Arc<russh::client::Handle<ClientHandler>>>,
     pub(crate) sftp: Option<russh_sftp::client::SftpSession>,
 }
 
@@ -373,7 +375,7 @@ async fn ssh_connect(
     let sftp = russh_sftp::client::SftpSession::new(sftp_channel.into_stream()).await.map_err(|e| format!("SFTP init error: {}", e))?;
 
     let mut s = state.lock().await;
-    s.session = Some(session);
+    s.session = Some(Arc::new(session));
     s.sftp = Some(sftp);
     Ok(())
 }
@@ -434,7 +436,7 @@ async fn ssh_connect_key(
     let sftp = russh_sftp::client::SftpSession::new(sftp_channel.into_stream()).await.map_err(|e| format!("SFTP init error: {}", e))?;
 
     let mut s = state.lock().await;
-    s.session = Some(session);
+    s.session = Some(Arc::new(session));
     s.sftp = Some(sftp);
     Ok(())
 }
@@ -594,15 +596,23 @@ async fn check_sudo_writable(path: String, sudo_password: String, state: State<'
 
 #[tauri::command]
 async fn list_directory(path: String, state: State<'_, SshSession>) -> Result<Vec<FileEntry>, String> {
-    let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
+    // Clone the connection handle and release the session lock BEFORE any
+    // network I/O. list_directory is driven by a background auto-refresh poll;
+    // holding the lock across the (possibly slow) `find` would serialize every
+    // other SSH operation behind the poll, so a rename or a click would appear
+    // frozen while it waited for the lock. russh multiplexes channels, so
+    // running exec on a cloned handle without holding the lock is safe.
+    let session = {
+        let s = state.lock().await;
+        s.session.as_ref().ok_or("Not connected")?.clone()
+    };
 
     let cmd = format!(
         "LC_ALL=C find {} -maxdepth 1 -mindepth 1 -exec stat -c '%n|%F|%s|%Y|%a' {{}} + 2>/dev/null; true",
         shell_escape(&path)
     );
 
-    let text = exec_ssh(session, &cmd).await?;
+    let text = exec_ssh(&session, &cmd).await?;
     let mut entries = Vec::new();
 
     for line in text.lines() {
@@ -642,7 +652,7 @@ async fn list_directory(path: String, state: State<'_, SshSession>) -> Result<Ve
 
     if entries.is_empty() {
         let check = format!("ls {} 2>&1", shell_escape(&path));
-        let check_output = exec_ssh(session, &check).await.unwrap_or_default();
+        let check_output = exec_ssh(&session, &check).await.unwrap_or_default();
         if check_output.contains("Permission denied") {
             return Err("Permission Denied: Sudo Required".to_string());
         }

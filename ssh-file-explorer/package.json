@@ -1,7 +1,7 @@
 {
   "name": "ssh-file-explorer",
   "private": true,
-  "version": "1.2.7",
+  "version": "1.2.8",
   "license": "MIT",
   "type": "module",
   "scripts": {
