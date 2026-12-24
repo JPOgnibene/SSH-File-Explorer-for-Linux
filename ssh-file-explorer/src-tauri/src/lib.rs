@@ -452,34 +452,42 @@ async fn ssh_disconnect(state: State<'_, SshSession>) -> Result<(), String> {
 }
 
 async fn exec_ssh(session: &russh::client::Handle<ClientHandler>, cmd: &str) -> Result<String, String> {
-    let mut channel = session.channel_open_session().await.map_err(|e| format!("Channel error: {}", e))?;
-    channel.exec(true, cmd.as_bytes()).await.map_err(|e| format!("Exec error: {}", e))?;
+    // The ENTIRE operation — opening the channel, sending exec, and reading
+    // output — is wrapped in one timeout. Callers hold the session lock across
+    // this call, so a hang in ANY step (not just the read) would deadlock every
+    // other SSH operation and freeze the whole app. The timeout guarantees the
+    // session lock is always released.
+    let fut = async {
+        let mut channel = session
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Channel error: {}", e))?;
+        channel
+            .exec(true, cmd.as_bytes())
+            .await
+            .map_err(|e| format!("Exec error: {}", e))?;
 
-    // Drive the channel's own message loop until the server closes it
-    // (wait() returns None). Reading via into_stream() relied on the stream
-    // reporting EOF; if that close sequence is ever missed the read blocks
-    // forever. Callers hold the session lock across this call, so a single
-    // hang here deadlocks every other SSH operation (the whole app freezes).
-    // The wait() loop ends deterministically on channel close, and the
-    // timeout guarantees the session lock is always released.
-    let mut output = Vec::new();
-    let collected = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut output = Vec::new();
         loop {
-            let Some(msg) = channel.wait().await else { break };
-            match msg {
-                russh::ChannelMsg::Data { ref data } => output.extend_from_slice(data.as_ref()),
-                russh::ChannelMsg::ExtendedData { ref data, .. } => output.extend_from_slice(data.as_ref()),
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Data { ref data }) => output.extend_from_slice(data.as_ref()),
+                Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => output.extend_from_slice(data.as_ref()),
+                // Stop at EOF: by the SSH spec all stdout/stderr has been sent,
+                // so we have the full output. Looping until the channel-close
+                // message (wait() -> None) instead can block indefinitely
+                // against servers whose close is delayed or missed.
+                Some(russh::ChannelMsg::Eof) => break,
+                None => break,
                 _ => {}
             }
         }
-    })
-    .await;
+        Ok::<String, String>(String::from_utf8_lossy(&output).into_owned())
+    };
 
-    if collected.is_err() {
-        return Err(format!("Command timed out: {}", cmd));
+    match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("Command timed out: {}", cmd)),
     }
-
-    Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
 async fn sudo_exec_ssh(session: &russh::client::Handle<ClientHandler>, password: &str, cmd: &str) -> Result<String, String> {
@@ -784,12 +792,20 @@ async fn delete_file(path: String, is_dir: bool, state: State<'_, SshSession>) -
 #[tauri::command]
 async fn rename_file(old_path: String, new_path: String, state: State<'_, SshSession>) -> Result<(), String> {
     let s = state.lock().await;
-    let session = s.session.as_ref().ok_or("Not connected")?;
-    let cmd = format!("mv {} {} 2>&1", shell_escape(&old_path), shell_escape(&new_path));
-    let output = exec_ssh(session, &cmd).await?;
-    if !output.trim().is_empty() {
-        return Err(output.trim().to_string());
-    }
+    let sftp = s.sftp.as_ref().ok_or("Not connected")?;
+    // Rename over the existing SFTP channel, which is already used for listing
+    // and transfers and is known-good. This avoids opening a new exec channel
+    // for `mv`, whose completion signalling hangs against some servers. On a
+    // permission error the message contains "Permission denied", so the
+    // frontend still falls back to sudo_rename_file. The timeout guarantees the
+    // session lock is released even if the request never completes.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sftp.rename(old_path, new_path),
+    )
+    .await
+    .map_err(|_| "Rename timed out".to_string())?
+    .map_err(|e| format!("Rename failed: {}", e))?;
     Ok(())
 }
 
