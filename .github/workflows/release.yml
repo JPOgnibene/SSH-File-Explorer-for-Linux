@@ -67,7 +67,6 @@ jobs:
         if: matrix.platform == 'windows-latest'
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
           files: |
             ssh-file-explorer/src-tauri/target/release/ssh-file-explorer.exe
             ssh-file-explorer/src-tauri/target/release/bundle/msi/*.msi
@@ -77,6 +76,8 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         uses: softprops/action-gh-release@v2
         with:
+          # Only this job generates the notes: the action appends them to an
+          # existing release, so doing it in both jobs lists everything twice.
           generate_release_notes: true
           files: |
             ssh-file-explorer/src-tauri/target/release/bundle/appimage/*.AppImage
