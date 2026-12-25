@@ -104,6 +104,9 @@ Build output is written to `ssh-file-explorer/src-tauri/target/release/`:
 ## Installing and running on Linux
 
 The Linux build ships in three formats, all for x86-64 (amd64).
+Download one from the
+[latest release](https://github.com/JPOgnibene/SSH-File-Explorer-for-Linux/releases/latest),
+then run the matching commands below in the folder you saved it to.
 
 ### AppImage (portable — recommended for quick testing)
 
@@ -111,14 +114,14 @@ No installation required. It bundles its own GTK/WebKit, so it runs on most
 distributions without installing extra system packages:
 
 ```bash
-chmod +x ssh-file-explorer_1.2.0_amd64.AppImage
-./ssh-file-explorer_1.2.0_amd64.AppImage
+chmod +x ssh-file-explorer_*_amd64.AppImage
+./ssh-file-explorer_*_amd64.AppImage
 ```
 
 ### Debian / Ubuntu (.deb)
 
 ```bash
-sudo apt install ./ssh-file-explorer_1.2.0_amd64.deb
+sudo apt install ./ssh-file-explorer_*_amd64.deb
 ```
 
 The package declares its runtime dependencies (`libwebkit2gtk-4.1-0`,
@@ -128,7 +131,7 @@ entry under the *Utility* category.
 ### Fedora / RHEL / openSUSE (.rpm)
 
 ```bash
-sudo dnf install ./ssh-file-explorer-1.2.0-1.x86_64.rpm
+sudo dnf install ./ssh-file-explorer-*.x86_64.rpm
 ```
 
 ### Linux runtime requirements
