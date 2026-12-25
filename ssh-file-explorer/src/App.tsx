@@ -164,9 +164,15 @@ function RenameInput({ initial, onCommit, onCancel }: {
       onBlur={() => finish(() => onCommit(value))}
       className="bg-zinc-800 text-zinc-200 text-sm px-2 py-0.5 rounded border border-zinc-600 focus:border-emerald-500 outline-none flex-1 min-w-0"
       onClick={(e) => e.stopPropagation()}
+      // Double-clicking a row opens the file; in here it only selects a word.
+      onDoubleClick={(e) => e.stopPropagation()}
     />
   );
 }
+
+// Loading a very large file into the editor locks up the whole window. The
+// backend enforces the same limit (MAX_EDITOR_BYTES) for sizes unknown here.
+const MAX_EDITOR_BYTES = 10 * 1024 * 1024;
 
 function App() {
   const [connected, setConnected] = useState(false);
@@ -299,6 +305,26 @@ function App() {
     window.addEventListener("click", dismissContextMenu);
     return () => { window.removeEventListener("keydown", handleKeyDown); window.removeEventListener("click", dismissContextMenu); };
   }, [connected]);
+
+  // The context menu closes on the first click of a double-click, so the second
+  // one would land on whatever is underneath: closing a rename box that just
+  // opened, or opening another file. Ignore it.
+  useEffect(() => {
+    let startedInMenu = false;
+    const handleMouse = (e: MouseEvent) => {
+      if (e.detail >= 2) {
+        if (startedInMenu) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      } else if (e.type === "mousedown") {
+        startedInMenu = e.target instanceof Element && e.target.closest("[data-context-menu]") !== null;
+      }
+    };
+    const types = ["mousedown", "click", "dblclick"] as const;
+    types.forEach(t => window.addEventListener(t, handleMouse, true));
+    return () => types.forEach(t => window.removeEventListener(t, handleMouse, true));
+  }, []);
 
   const listFilesRef = useRef<(path: string) => Promise<void>>(null as unknown as (path: string) => Promise<void>);
 
@@ -1155,6 +1181,10 @@ function App() {
     const filePath = dir === "/" ? `/${file.name}` : `${dir}/${file.name}`;
     if (file.is_dir) {
       listFiles(filePath);
+      return;
+    }
+    if (file.size > MAX_EDITOR_BYTES) {
+      setError(`"${file.name}" is too large to open in the editor (${formatSize(file.size)}, limit 10 MB). Download it instead.`);
       return;
     }
     setError("");
@@ -2287,6 +2317,7 @@ function App() {
               el.style.top = `${y}px`;
             }
           }}
+          data-context-menu=""
           className="fixed z-50 bg-zinc-800 border border-zinc-700 rounded-lg shadow-xl py-1 min-w-[160px]"
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={() => setContextMenu(null)}
